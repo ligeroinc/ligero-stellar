@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package ligero.v1;
+
+import "common.proto";
+import "google/protobuf/timestamp.proto";
+
+// ===================================================================
+// UTILITY MESSAGES
+// ===================================================================
+
+// A packed vector of uint32 limbs used by encoded rows and field elements.
+message FixedU32Vector {
+  // The application layer enforces the expected size for each use.
+  repeated fixed32 values = 1;
+}
+
+// ===================================================================
+// CORE PROOF MESSAGES
+// ===================================================================
+
+// Contextual metadata identifying the proof parameters and generation context.
+message ProofMetadata {
+  string prover_version = 1;
+  uint32 proof_schema_version = 2;
+  ligero.common.v1.ProofType proof_type = 3;
+  ligero.common.v1.HashDigest program_hash = 4;
+  google.protobuf.Timestamp generated_at = 5;
+  uint32 packing_size = 6;
+  uint32 codeword_size = 7;
+  uint32 sample_size = 8;
+  uint32 security_level = 9;
+}
+
+// The payload for a standard Ligero zero-knowledge proof execution.
+message ClassicProofPayload {
+  // The root hash of the Merkle tree committing to the interleaved RS codewords.
+  ligero.common.v1.MerkleDecommitment merkle_tree = 1;
+
+  // Challenges
+  FixedU32Vector encoded_code = 2;
+  FixedU32Vector encoded_linear = 3;
+  FixedU32Vector encoded_quadratic = 4;
+
+  // The sampled witness data in flat row-major layout.
+  // Layout: [Row0Col0..ColT, Row1Col0..ColT, ...] where each element is
+  // a fixed-width field element (e.g. 8 x fixed32 for BN254).
+  FixedU32Vector sampled_data = 5;
+}
+
+enum PreprocessingRowTag {
+  PREPROCESSING_ROW_TAG_UNSPECIFIED = 0;
+  PREPROCESSING_ROW_TAG_STAGE0_MATRIX = 1;
+  PREPROCESSING_ROW_TAG_STAGE1_LINEAR_WITNESS = 2;
+  PREPROCESSING_ROW_TAG_STAGE1_QUADRATIC_WITNESS = 3;
+  PREPROCESSING_ROW_TAG_STAGE2_LINEAR_RANDOMNESS = 4;
+  PREPROCESSING_ROW_TAG_STAGE2_QUADRATIC_RANDOMNESS = 5;
+  PREPROCESSING_ROW_TAG_STAGE3_POWERS = 6;
+  PREPROCESSING_ROW_TAG_STAGE4_LOOKUP = 7;
+}
+
+// One chronological row record opened at every sampled codeword column.
+message PreprocessingSampledRow {
+  PreprocessingRowTag tag = 1;
+  FixedU32Vector flattened_limbs = 2;
+}
+
+// A stage commitment and the ordered row records needed to open it.
+message PreprocessingStageOpening {
+  ligero.common.v1.MerkleDecommitment merkle_tree = 1;
+  repeated PreprocessingSampledRow sampled_rows = 2;
+}
+
+// The complete preprocessing proof consumed by verifier_backend.
+message PreprocessingProofPayload {
+  PreprocessingStageOpening stage0 = 1;
+  PreprocessingStageOpening stage1 = 2;
+  PreprocessingStageOpening stage2 = 3;
+  PreprocessingStageOpening stage3 = 4;
+  PreprocessingStageOpening stage4 = 5;
+
+  // The evaluated affine-instance contribution.
+  FixedU32Vector instance_sum = 6;
+
+  FixedU32Vector encoded_lookup_lhs_accumulator = 7;
+  FixedU32Vector encoded_lookup_rhs_accumulator = 8;
+  FixedU32Vector encoded_code_test = 9;
+  FixedU32Vector encoded_linear_test = 10;
+  FixedU32Vector encoded_quadratic_test = 11;
+  FixedU32Vector encoded_randomness_fingerprint_witness_term = 12;
+  FixedU32Vector encoded_randomness_fingerprint_preprocessing_term = 13;
+}
+
+// The top-level envelope containing the proof and its routing metadata.
+message ProofEnvelope {
+  ProofMetadata metadata = 1;
+
+  oneof payload {
+    ClassicProofPayload classic = 2;
+    PreprocessingProofPayload preprocessing = 3;
+  }
+}

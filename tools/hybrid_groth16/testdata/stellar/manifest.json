@@ -1,0 +1,46 @@
+{
+  "description": "Fixed public interoperability fixtures exported from three native-verified Ed25519 payment proof pairs; no proving keys or private witness data.",
+  "source": "stellar-export, 2026-11-19",
+  "files": {
+    "keys.bin": {
+      "bytes": 12188,
+      "sha256": "5055bcbd9ce9deeadcc10ff6c160bb11efad6dee3f33061a69a66f9a07f12f38"
+    },
+    "run-1/commitment-scalar.bin": {
+      "bytes": 32,
+      "sha256": "a65deba5bbc1c44b1c19a353aeffa6a3d77fb6bd6d24370ccbe1b915c5c97ab1"
+    },
+    "run-1/inputs.bin": {
+      "bytes": 2976,
+      "sha256": "e41bb3ea5c3c24975d2a8910fddba307b03b52869b268f5859bc768ebc17fdfa"
+    },
+    "run-1/proof.bin": {
+      "bytes": 640,
+      "sha256": "fa965b177efa210799931cb6c59f6c5deec462b3669311672b476a3268a6b8c2"
+    },
+    "run-2/commitment-scalar.bin": {
+      "bytes": 32,
+      "sha256": "fd8341800ffa749324bcb3ed19542a073e4f0d3ad2bf13ce538d73966c93af8f"
+    },
+    "run-2/inputs.bin": {
+      "bytes": 2976,
+      "sha256": "3579a9e0e11bc08204685fd9be5cd75ae8bf8fb996f8afd6369fc90eeb9f50c2"
+    },
+    "run-2/proof.bin": {
+      "bytes": 640,
+      "sha256": "a6ce2f90508c5cc6428864f4c5cc4777b72ab5de6ff08aacdc5d97a50d26cdc7"
+    },
+    "run-3/commitment-scalar.bin": {
+      "bytes": 32,
+      "sha256": "5e53474040c9fcce6405a39293e8c8738bab32c35434d6c6bb6ba86b934dd6a9"
+    },
+    "run-3/inputs.bin": {
+      "bytes": 2976,
+      "sha256": "ad63a82a38e6ec5c45e910030cdb6640cd0d2e86b14c78683e148f2840e0d5f1"
+    },
+    "run-3/proof.bin": {
+      "bytes": 640,
+      "sha256": "6eff65084511cc2f48adb694f0bf4a485c0ff73b7f8fd736ac9a32e7bf53811e"
+    }
+  }
+}

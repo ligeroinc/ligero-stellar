@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package ligero.common.v1;
+
+// Defines the cryptographic hash algorithm used.
+enum HashAlgorithm {
+  HASH_ALGORITHM_UNSPECIFIED = 0;
+  HASH_ALGORITHM_SHA256 = 1;
+  // HASH_ALGORITHM_KECCAK256 = 2;
+  // HASH_ALGORITHM_BLAKE3 = 3;
+}
+
+// Defines the cryptographic proof system variant used.
+enum ProofType {
+  PROOF_TYPE_UNSPECIFIED = 0;
+  PROOF_TYPE_CLASSIC = 1;
+  PROOF_TYPE_PREPROCESSING = 2;
+}
+
+// Represents a generic cryptographic hash digest.
+message HashDigest {
+  // The actual raw bytes of the hash.
+  // Length validation (e.g., 32 bytes for SHA-256) is handled by the application layer.
+  bytes value = 1;
+}
+
+// One explicitly positioned node in a Merkle opening.
+//
+// Positions use a zero-based breadth-first binary-heap layout: the root is 0,
+// and the children of node i are 2*i+1 and 2*i+2.
+message MerkleNode {
+  uint64 position = 1;
+  HashDigest hash = 2;
+}
+
+// Represents a portable cryptographic decommitment against a Merkle tree.
+// Internal nodes are algorithm(left_hash_bytes || right_hash_bytes), without
+// a prefix or length framing.
+message MerkleDecommitment {
+  HashAlgorithm algorithm = 1;
+  HashDigest root = 2;
+
+  // Total nodes in the full binary tree. It is 2^(height+1)-1, and leaves
+  // begin at tree_size / 2.
+  uint64 tree_size = 3;
+
+  // Zero-based offsets within the leaf level, in strictly increasing order.
+  // Leaf i occupies heap position tree_size / 2 + i.
+  repeated uint32 leaf_indices = 4;
+
+  // Required sibling nodes, in strictly increasing position order.
+  repeated MerkleNode sibling_nodes = 5;
+}

@@ -1,0 +1,92 @@
+// The same BN254 arithmetic as the commitment and reference-test kernels.
+@LIGETRON_WGSL_BIGINT_CONTENT@
+@LIGETRON_WGSL_BN254FR_CONTENT@
+
+struct hybrid_row_parameters {
+    alpha: bigint,
+    beta: bigint,
+    lambda: bigint,
+    gamma: bigint,
+    // x is one only for the first row of a quadratic triple.
+    kind: vec4u,
+}
+struct hybrid_tile_parameters {
+    // rows, full codeword length, retained domain length, tile index
+    shape: vec4u,
+    // first physical row (parameter offset), tile count, unused, unused
+    offset: vec4u,
+}
+@group(0) @binding(0) var<storage, read> hybrid_values: array<bigint>;
+@group(0) @binding(1) var<storage, read> hybrid_coefficients: array<bigint>;
+@group(0) @binding(2) var<storage, read> hybrid_weights: array<hybrid_row_parameters>;
+@group(0) @binding(3) var<storage, read_write> hybrid_partial: array<bigint>;
+@group(0) @binding(4) var<uniform> hybrid_tile: hybrid_tile_parameters;
+
+fn hybrid_mul(a: bigint, b: bigint) -> bigint {
+    return barrett_reduce_wide(bigint_mul_wide(a, b));
+}
+fn hybrid_add(a: bigint, b: bigint) -> bigint {
+    return bn254fr_reduce(bigint_add(a, b));
+}
+
+// One invocation owns one evaluation in one tile. All five aggregates stay
+// private until written to that tile's disjoint partial-output region.
+@compute @workgroup_size(128)
+fn hybrid_aggregate(@builtin(global_invocation_id) gid: vec3u) {
+    let point = gid.x;
+    let domain = hybrid_tile.shape.z;
+    if (point >= domain) { return; }
+    let width = hybrid_tile.shape.y;
+    var a = bigint_from_u32(0u);
+    var b = bigint_from_u32(0u);
+    var linear = bigint_from_u32(0u);
+    var quadratic = bigint_from_u32(0u);
+    var fingerprint = bigint_from_u32(0u);
+    for (var row = 0u; row < hybrid_tile.shape.x; row++) {
+        let weights = hybrid_weights[hybrid_tile.offset.x + row];
+        let index = row * width + 2u * point;
+        let x = hybrid_values[index];
+        let c = hybrid_coefficients[index];
+        a = hybrid_add(a, hybrid_mul(x, weights.alpha));
+        if (hybrid_tile.offset.z == 0u) { b = hybrid_add(b, hybrid_mul(c, weights.beta)); }
+        linear = hybrid_add(linear, hybrid_mul(x, c));
+        if (hybrid_tile.offset.z == 0u) { fingerprint = hybrid_add(fingerprint, hybrid_mul(c, weights.lambda)); }
+        if (weights.kind.x != 0u) {
+            let y = hybrid_values[index + width];
+            let z = hybrid_values[index + 2u * width];
+            var difference = bigint_sub_cc(hybrid_mul(x, y), z);
+            if (difference.carry) { difference.sum = bigint_add(difference.sum, BN254_p); }
+            quadratic = hybrid_add(quadratic, hybrid_mul(difference.sum, weights.gamma));
+        }
+    }
+    let base = hybrid_tile.shape.w * 5u * domain + point;
+    hybrid_partial[base] = a;
+    hybrid_partial[base + domain] = b;
+    hybrid_partial[base + 2u * domain] = linear;
+    hybrid_partial[base + 3u * domain] = quadratic;
+    hybrid_partial[base + 4u * domain] = fingerprint;
+}
+
+@group(0) @binding(5) var<storage, read> hybrid_partials_in: array<bigint>;
+@group(0) @binding(6) var<storage, read> hybrid_s_powers: array<bigint>;
+@group(0) @binding(7) var<storage, read_write> hybrid_responses: array<bigint>;
+@group(0) @binding(8) var<uniform> hybrid_reduction: hybrid_tile_parameters;
+
+@compute @workgroup_size(128)
+fn hybrid_reduce(@builtin(global_invocation_id) gid: vec3u) {
+    let point = gid.x;
+    let domain = hybrid_reduction.shape.z;
+    let width = hybrid_reduction.shape.y;
+    let response = gid.y;
+    if (point >= domain || response >= 5u) { return; }
+    if (hybrid_reduction.offset.z != 0u && (response == 1u || response == 4u)) { return; }
+    var sum = bigint_from_u32(0u);
+    for (var tile = 0u; tile < hybrid_reduction.offset.y; tile++) {
+        sum = hybrid_add(sum, hybrid_partials_in[(tile * 5u + response) * domain + point]);
+    }
+    if (response == 4u) { sum = hybrid_mul(sum, hybrid_s_powers[2u * point]); }
+    // Existing inverse_2k uses the message root, the inverse of the codeword
+    // root. Reverse the subdomain order before interpolation with that root.
+    let message_point = (domain - point) & (domain - 1u);
+    hybrid_responses[response * width + message_point] = sum;
+}

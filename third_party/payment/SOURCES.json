@@ -1,0 +1,42 @@
+[
+  {
+    "path": "third_party/payment/ligeroclear/zk/src/payroll_verification.cpp",
+    "repository": "https://github.com/ligeroinc/ligeroclear",
+    "commit": "97bfd2e692a9a8bfdb167a08dec563e2ea61f732",
+    "upstream_path": "zk/src/payroll_verification.cpp",
+    "sha256": "c8f9b8991ef7548e6a04157d0d43e2218b5a33d32489eb098cb991cfd8fbfd32",
+    "license": "Apache-2.0"
+  },
+  {
+    "path": "third_party/payment/ligeroclear/zk/src/make_test_inputs.mjs",
+    "repository": "https://github.com/ligeroinc/ligeroclear",
+    "commit": "97bfd2e692a9a8bfdb167a08dec563e2ea61f732",
+    "upstream_path": "zk/src/make_test_inputs.mjs",
+    "sha256": "a260fe9d770d3ee638a71294622ca6356eba37da7bbf44619931fc56ecb12922",
+    "license": "Apache-2.0"
+  },
+  {
+    "path": "third_party/payment/ligero-prover/sdk/cpp/src/poseidon_constant.cpp",
+    "repository": "https://github.com/ligeroinc/ligero-prover",
+    "commit": "32e85255ae2d5a69b0e1193bcca3891a113d7b8c",
+    "upstream_path": "sdk/cpp/src/poseidon_constant.cpp",
+    "sha256": "c0479e790cb037419ca0797a174f37354b75c6c14b39acd58e06e63ecba7d938",
+    "license": "Apache-2.0"
+  },
+  {
+    "path": "third_party/payment/ligero-prover/sdk/cpp/src/eddsa.cpp",
+    "repository": "https://github.com/ligeroinc/ligero-prover",
+    "commit": "32e85255ae2d5a69b0e1193bcca3891a113d7b8c",
+    "upstream_path": "sdk/cpp/src/eddsa.cpp",
+    "sha256": "b72702398e2dd1ace8a155b51c5889ed719ed72ba0d35e366e6b29f30831326e",
+    "license": "Apache-2.0"
+  },
+  {
+    "path": "third_party/payment/ligero-prover/sdk/cpp/src/babyjubjub.cpp",
+    "repository": "https://github.com/ligeroinc/ligero-prover",
+    "commit": "32e85255ae2d5a69b0e1193bcca3891a113d7b8c",
+    "upstream_path": "sdk/cpp/src/babyjubjub.cpp",
+    "sha256": "85c39b03d51c59f9fb61a37c0ad0b893fd20ada54f4f6d67f47030547af1652b",
+    "license": "Apache-2.0"
+  }
+]

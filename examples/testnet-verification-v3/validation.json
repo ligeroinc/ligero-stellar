@@ -1,0 +1,44 @@
+{
+  "success": true,
+  "mode": "simulation",
+  "contract": "CCZTS7M33GZURWTDUSGZ4IFYDXIS4QFQ5SFELXTAMNL5P4IEODXA4DJC",
+  "network_passphrase": "Test SDF Network ; September 2015",
+  "key_sha256": "9e15445ae428297f15c73d1cf6a7ed92af2f90f26fccc124c47af693fbb22bb4",
+  "relation_id": "fc7250b70afdcaa14af361bfbe408ad78f68f013bcb045783f93ad504b2cd51d",
+  "case": "run-1",
+  "simulation_verified": true,
+  "submitted": false,
+  "minimum_resource_fee_stroops": 3005405,
+  "simulation_cost": null,
+  "scope": "Stateless proof verification; no transfer, nullifier consumption or pool transition.",
+  "altered_statement_rejected": true,
+  "checked_date": "2026-12-07",
+  "fixture_origin": "historical",
+  "protocol_version": 30,
+  "cli_version": "30.0.1",
+  "rpc_url": "https://soroban-testnet.stellar.org",
+  "declared_resources": {
+    "footprint": {
+      "read_only": [
+        {
+          "contract_code": {
+            "hash": "ab9a32f95a3d00da4a7228b6a5122a3ebda67e0ea44ebdb550252df489cdd35d"
+          }
+        }
+      ],
+      "read_write": [
+        {
+          "contract_data": {
+            "contract": "CCZTS7M33GZURWTDUSGZ4IFYDXIS4QFQ5SFELXTAMNL5P4IEODXA4DJC",
+            "key": "ledger_key_contract_instance",
+            "durability": "persistent"
+          }
+        }
+      ]
+    },
+    "instructions": 132790045,
+    "disk_read_bytes": 12316,
+    "write_bytes": 12316
+  },
+  "archived_contract_entries_restored_in_simulation": true
+}

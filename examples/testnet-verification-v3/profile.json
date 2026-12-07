@@ -1,0 +1,14 @@
+{
+  "scope": "Historical synthetic verification-only fixture, not a freshly generated SDK proof",
+  "protocol": "unmasked-v3",
+  "network_passphrase": "Test SDF Network ; September 2015",
+  "contract": "CCZTS7M33GZURWTDUSGZ4IFYDXIS4QFQ5SFELXTAMNL5P4IEODXA4DJC",
+  "keys_sha256": "9e15445ae428297f15c73d1cf6a7ed92af2f90f26fccc124c47af693fbb22bb4",
+  "relation_id": "fc7250b70afdcaa14af361bfbe408ad78f68f013bcb045783f93ad504b2cd51d",
+  "proof_origin": "Ligetron browser payment verification run recorded 2026-11-20; canonical proof and shared fields recovered from saved successful pair verification.",
+  "statement_origin": "Independent optimized Ed25519 synthetic normal-1 fixture public.json, compared exactly to proof application fields. This represents no funded notes.",
+  "upstream_revision": "15692d84588b4e1dd035e65da1fd403715b5d4b1",
+  "includes_private_witness": false,
+  "includes_proving_keys": false,
+  "fresh_sdk_default_compatible": false
+}

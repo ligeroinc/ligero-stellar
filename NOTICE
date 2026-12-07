@@ -1,0 +1,20 @@
+Ligero Stellar Proof SDK
+Copyright Ligero, Inc.
+
+This SDK incorporates selected proof-system source from ligeroinc/ligetron,
+feature/stellar-payment-groth16, revision
+15692d84588b4e1dd035e65da1fd403715b5d4b1.
+
+The upstream Ligetron source is licensed under Apache License 2.0. Existing
+copyright and license notices are retained. UPSTREAM.json identifies the imported
+source snapshot; subsequent SDK changes are recorded in this repository's history.
+
+Dependency license notices and source provenance are retained alongside vendored
+files under third_party. Go dependency versions and checksums are recorded in each
+module's go.mod and go.sum. Dawn and other build dependencies retain their own
+licenses; linking them does not relicense their source.
+
+No relayer, indexer, privacy-pool contract, verifier contract source, contract Wasm,
+wallet credentials, deployment secrets, or production database is distributed as
+part of this SDK. Soroban verification requires an externally deployed compatible
+verifier and its independently selected verification-key identity.

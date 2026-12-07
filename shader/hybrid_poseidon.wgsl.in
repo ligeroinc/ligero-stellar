@@ -1,0 +1,1602 @@
+// Copyright (C) 2023-2026 Ligero, Inc. Licensed under Apache-2.0.
+// Bit-exact Poseidon1 BN254 Fr: width 5, rate 4, RF=8, RP=60, alpha=5.
+// Arithmetic is shared with the existing NTT/encoding kernels. Inputs and
+// digests are canonical eight-u32 little-endian field values; intermediate
+// sponge states and the supplied round/MDS constants use Montgomery form.
+@LIGETRON_WGSL_BIGINT_CONTENT@
+@LIGETRON_WGSL_BN254FR_CONTENT@
+
+const POSEIDON_R2 = bigint(array<uint128, 2>(
+    uint128(0xae216da7u, 0x1bb8e645u, 0xe35c59e3u, 0x53fe3ab1u),
+    uint128(0x53bb8085u, 0x8c49833du, 0x7f4e44a5u, 0x0216d0b1u)));
+const POSEIDON_NODE_DOMAIN = bigint(array<uint128, 2>(
+    uint128(0x314e4f44u, 0x004c4750u, 0u, 0u), uint128(0u)));
+
+struct poseidon_parameters {
+    // Columns: number of columns, rows in this input tile, first global row,
+    // flags (bit 0 initializes; bit 1 pads/finalizes).
+    // Merkle: unused, parent count, first heap parent index, unused.
+    shape: vec4u,
+    // Columns: full 64-bit domain in low/high words, two reserved words.
+    domain: vec4u,
+}
+@group(0) @binding(0) var<storage, read> poseidon_input: array<bigint>;
+// Columns: five structure-of-arrays lanes, each containing n columns.
+// Finalization replaces lane zero with canonical digests. Merkle dispatches
+// instead bind a complete canonical heap-layout node array here.
+@group(0) @binding(1) var<storage, read_write> poseidon_output: array<bigint>;
+@group(0) @binding(2) var<uniform> poseidon_params: poseidon_parameters;
+// 340 round constants followed by the 25 row-major MDS entries, all already
+// Montgomery encoded by the host from the existing CPU constants.
+@group(0) @binding(3) var<storage, read> poseidon_constants: array<bigint>;
+
+fn poseidon_add(a: bigint, b: bigint) -> bigint {
+    return bn254fr_reduce(bigint_add(a, b));
+}
+fn poseidon_to_mont(a: bigint) -> bigint {
+    return montgomery_mul(a, POSEIDON_R2);
+}
+fn poseidon_to_canonical(a: bigint) -> bigint {
+    return montgomery_mul(a, bigint_from_u32(1u));
+}
+fn poseidon_sbox(a: bigint) -> bigint {
+    let squared = montgomery_mul(a, a);
+    let fourth = montgomery_mul(squared, squared);
+    return montgomery_mul(fourth, a);
+}
+fn poseidon_permute(state: ptr<function, array<bigint, 5>>) {
+    for (var round = 0u; round < 68u; round++) {
+        for (var lane = 0u; lane < 5u; lane++) {
+            (*state)[lane] = poseidon_add((*state)[lane], poseidon_constants[5u * round + lane]);
+        }
+        let nonlinear_lanes = select(1u, 5u, round < 4u || round >= 64u);
+        for (var lane = 0u; lane < nonlinear_lanes; lane++) {
+            (*state)[lane] = poseidon_sbox((*state)[lane]);
+        }
+        var next: array<bigint, 5>;
+        for (var row = 0u; row < 5u; row++) {
+            var sum = bigint_from_u32(0u);
+            for (var column = 0u; column < 5u; column++) {
+                sum = poseidon_add(sum, montgomery_mul(
+                    poseidon_constants[340u + 5u * row + column], (*state)[column]));
+            }
+            next[row] = sum;
+        }
+        *state = next;
+    }
+}
+
+// Each invocation hashes one column. Host row tiles may split sponge-rate
+// blocks: global_row_start retains the position across arbitrary tile bounds.
+// This avoids reading the encoded matrix back to the CPU or binding a whole
+// matrix larger than the device's storage-buffer limit.
+@compute @workgroup_size(64)
+fn poseidon_columns(@builtin(global_invocation_id) gid: vec3u) {
+    let column = gid.x;
+    let n = poseidon_params.shape.x;
+    if (column >= n) { return; }
+    var state: array<bigint, 5>;
+    if ((poseidon_params.shape.w & 1u) != 0u) {
+        let domain = bigint(array<uint128, 2>(
+            uint128(poseidon_params.domain.x, poseidon_params.domain.y, 0u, 0u), uint128(0u)));
+        state[4] = poseidon_to_mont(domain);
+    } else {
+        for (var lane = 0u; lane < 5u; lane++) {
+            state[lane] = poseidon_output[lane * n + column];
+        }
+    }
+    var position = poseidon_params.shape.z & 3u;
+    for (var row = 0u; row < poseidon_params.shape.y; row++) {
+        state[position] = poseidon_add(state[position], poseidon_to_mont(poseidon_input[row * n + column]));
+        position++;
+        if (position == 4u) {
+            poseidon_permute(&state);
+            position = 0u;
+        }
+    }
+    if ((poseidon_params.shape.w & 2u) != 0u) {
+        // CPU sponge::finish always pads and permutes, including exact-rate
+        // message lengths and empty messages. BN254_mont_R represents one.
+        state[position] = poseidon_add(state[position], BN254_mont_R);
+        poseidon_permute(&state);
+        state[0] = poseidon_to_canonical(state[0]);
+    }
+    for (var lane = 0u; lane < 5u; lane++) {
+        poseidon_output[lane * n + column] = state[lane];
+    }
+}
+
+// Independent parents at one heap level. Unlike the general sponge hash,
+// poseidon1::compress has NO appended one: {left,right,0,0,nodeDomain} is
+// permuted once. Dispatch levels from leaves upward with ordered submissions.
+@compute @workgroup_size(64)
+fn poseidon_merkle(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= poseidon_params.shape.y) { return; }
+    let parent = poseidon_params.shape.z + gid.x;
+    var state: array<bigint, 5>;
+    state[0] = poseidon_to_mont(poseidon_output[2u * parent + 1u]);
+    state[1] = poseidon_to_mont(poseidon_output[2u * parent + 2u]);
+    state[4] = poseidon_to_mont(POSEIDON_NODE_DOMAIN);
+    poseidon_permute(&state);
+    poseidon_output[parent] = poseidon_to_canonical(state[0]);
+}
+
+// Cooperative alternative to the scalar-per-column entry points. Append this
+// fragment to hybrid_poseidon.wgsl after its shared bigint/field declarations.
+// It uses the same four bindings and exactly the same constants/hash outputs.
+// Dispatch ceil(column_count / 8) workgroups, or ceil(parent_count / 8).
+// Eight lanes own one sponge; lanes 0..4 each hold one field coordinate and
+// lanes 5..7 participate in barriers. All lanes remain active at partial tails.
+var<workgroup> poseidon_cooperative_state: array<bigint, 40>;
+
+fn poseidon_cooperative_permute(lane: u32, base: u32, valid_column: bool) {
+    for (var round = 0u; round < 68u; round++) {
+        if (valid_column && lane < 5u) {
+            var value = poseidon_add(poseidon_cooperative_state[base + lane],
+                poseidon_constants[5u * round + lane]);
+            if (round < 4u || round >= 64u || lane == 0u) {
+                value = poseidon_sbox(value);
+            }
+            poseidon_cooperative_state[base + lane] = value;
+        }
+        // Each MDS output depends on all five S-box/round-constant outputs.
+        workgroupBarrier();
+        var next = bigint_from_u32(0u);
+        if (valid_column && lane < 5u) {
+            for (var column = 0u; column < 5u; column++) {
+                next = poseidon_add(next, montgomery_mul(
+                    poseidon_constants[340u + 5u * lane + column],
+                    poseidon_cooperative_state[base + column]));
+            }
+        }
+        // No coordinate is overwritten until every lane has read the old
+        // state. The next round reads only its own coordinate before its first
+        // barrier, so an additional barrier after this write is unnecessary.
+        workgroupBarrier();
+        if (valid_column && lane < 5u) {
+            poseidon_cooperative_state[base + lane] = next;
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn poseidon_columns_cooperative(@builtin(local_invocation_id) lid: vec3u,
+                               @builtin(workgroup_id) wid: vec3u) {
+    let lane = lid.x & 7u;
+    let local_column = lid.x >> 3u;
+    let column = 8u * wid.x + local_column;
+    let n = poseidon_params.shape.x;
+    let valid_column = column < n;
+    let base = 5u * local_column;
+    if (valid_column && lane < 5u) {
+        var value = bigint_from_u32(0u);
+        if ((poseidon_params.shape.w & 1u) != 0u) {
+            if (lane == 4u) {
+                let domain = bigint(array<uint128, 2>(
+                    uint128(poseidon_params.domain.x, poseidon_params.domain.y, 0u, 0u), uint128(0u)));
+                value = poseidon_to_mont(domain);
+            }
+        } else {
+            value = poseidon_output[lane * n + column];
+        }
+        poseidon_cooperative_state[base + lane] = value;
+    }
+    var position = poseidon_params.shape.z & 3u;
+    for (var row = 0u; row < poseidon_params.shape.y; row++) {
+        if (valid_column && lane == position) {
+            poseidon_cooperative_state[base + lane] = poseidon_add(
+                poseidon_cooperative_state[base + lane],
+                poseidon_to_mont(poseidon_input[row * n + column]));
+        }
+        position++;
+        if (position == 4u) {
+            // Position and row count are uniform across the workgroup. Never
+            // put this call inside the varying valid_column/lane branches.
+            poseidon_cooperative_permute(lane, base, valid_column);
+            position = 0u;
+        }
+    }
+    if ((poseidon_params.shape.w & 2u) != 0u) {
+        if (valid_column && lane == position) {
+            poseidon_cooperative_state[base + lane] = poseidon_add(
+                poseidon_cooperative_state[base + lane], BN254_mont_R);
+        }
+        poseidon_cooperative_permute(lane, base, valid_column);
+        if (valid_column && lane == 0u) {
+            poseidon_cooperative_state[base] = poseidon_to_canonical(poseidon_cooperative_state[base]);
+        }
+    }
+    if (valid_column && lane < 5u) {
+        poseidon_output[lane * n + column] = poseidon_cooperative_state[base + lane];
+    }
+}
+
+@compute @workgroup_size(64)
+fn poseidon_merkle_cooperative(@builtin(local_invocation_id) lid: vec3u,
+                              @builtin(workgroup_id) wid: vec3u) {
+    let lane = lid.x & 7u;
+    let local_column = lid.x >> 3u;
+    let index = 8u * wid.x + local_column;
+    let valid_column = index < poseidon_params.shape.y;
+    let parent = poseidon_params.shape.z + index;
+    let base = 5u * local_column;
+    if (valid_column && lane < 5u) {
+        var value = bigint_from_u32(0u);
+        if (lane < 2u) {
+            value = poseidon_to_mont(poseidon_output[2u * parent + 1u + lane]);
+        } else if (lane == 4u) {
+            value = poseidon_to_mont(POSEIDON_NODE_DOMAIN);
+        }
+        poseidon_cooperative_state[base + lane] = value;
+    }
+    // Merkle compression remains unpadded: exactly one permutation.
+    poseidon_cooperative_permute(lane, base, valid_column);
+    if (valid_column && lane == 0u) {
+        poseidon_output[parent] = poseidon_to_canonical(poseidon_cooperative_state[base]);
+    }
+}
+
+// BEGIN GENERATED POSEIDON FIELD ARITHMETIC
+// Generated by tools/poseidon/generate_gpu_field.py.
+// Specialized field arithmetic for the sparse Poseidon kernel only. The
+// generic bigint/BN254 code above remains the encoding and dense/cooperative
+// reference implementation. Static eight-u32 words avoid nested u128 carry
+// bookkeeping and dynamic private-array indexing without changing any bits.
+//
+// Raw multiplication accepts the FULL 256-bit operand range. Each schoolbook
+// step obeys a*b + old_word + carry <= (B-1)^2+2(B-1)=B^2-1 for B=2^32.
+// Its carry fits one u32, and the new top word is zero before assignment.
+fn poseidon_sparse_mul_wide(pa : bigint, pb : bigint) -> bigint_wide {
+    let a0 = pa.limbs[0][0];
+    let a1 = pa.limbs[0][1];
+    let a2 = pa.limbs[0][2];
+    let a3 = pa.limbs[0][3];
+    let a4 = pa.limbs[1][0];
+    let a5 = pa.limbs[1][1];
+    let a6 = pa.limbs[1][2];
+    let a7 = pa.limbs[1][3];
+    let b0 = pb.limbs[0][0];
+    let b1 = pb.limbs[0][1];
+    let b2 = pb.limbs[0][2];
+    let b3 = pb.limbs[0][3];
+    let b4 = pb.limbs[1][0];
+    let b5 = pb.limbs[1][1];
+    let b6 = pb.limbs[1][2];
+    let b7 = pb.limbs[1][3];
+    var t0 = 0u;
+    var t1 = 0u;
+    var t2 = 0u;
+    var t3 = 0u;
+    var t4 = 0u;
+    var t5 = 0u;
+    var t6 = 0u;
+    var t7 = 0u;
+    var t8 = 0u;
+    var t9 = 0u;
+    var t10 = 0u;
+    var t11 = 0u;
+    var t12 = 0u;
+    var t13 = 0u;
+    var t14 = 0u;
+    var t15 = 0u;
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b0);
+            let sum = u32_add_cc(product.lo, t0);
+            carry = product.hi + u32(sum.carry);
+            t0 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b0);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t1);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t1 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b0);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t2);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t2 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b0);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t3);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t3 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b0);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t4);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b0);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t5);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b0);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t6);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b0);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t7);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        t8 = carry;
+    }
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b1);
+            let sum = u32_add_cc(product.lo, t1);
+            carry = product.hi + u32(sum.carry);
+            t1 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b1);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t2);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t2 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b1);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t3);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t3 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b1);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t4);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b1);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t5);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b1);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t6);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b1);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t7);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b1);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t8);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        t9 = carry;
+    }
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b2);
+            let sum = u32_add_cc(product.lo, t2);
+            carry = product.hi + u32(sum.carry);
+            t2 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b2);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t3);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t3 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b2);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t4);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b2);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t5);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b2);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t6);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b2);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t7);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b2);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t8);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b2);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t9);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        t10 = carry;
+    }
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b3);
+            let sum = u32_add_cc(product.lo, t3);
+            carry = product.hi + u32(sum.carry);
+            t3 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b3);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t4);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b3);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t5);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b3);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t6);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b3);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t7);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b3);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t8);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b3);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t9);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b3);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t10);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        t11 = carry;
+    }
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b4);
+            let sum = u32_add_cc(product.lo, t4);
+            carry = product.hi + u32(sum.carry);
+            t4 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b4);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t5);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b4);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t6);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b4);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t7);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b4);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t8);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b4);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t9);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b4);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t10);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b4);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t11);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        t12 = carry;
+    }
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b5);
+            let sum = u32_add_cc(product.lo, t5);
+            carry = product.hi + u32(sum.carry);
+            t5 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b5);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t6);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b5);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t7);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b5);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t8);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b5);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t9);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b5);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t10);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b5);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t11);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b5);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t12);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t12 = second.sum;
+        }
+        t13 = carry;
+    }
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b6);
+            let sum = u32_add_cc(product.lo, t6);
+            carry = product.hi + u32(sum.carry);
+            t6 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b6);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t7);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b6);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t8);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b6);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t9);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b6);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t10);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b6);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t11);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b6);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t12);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t12 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b6);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t13);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t13 = second.sum;
+        }
+        t14 = carry;
+    }
+    {
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(a0, b7);
+            let sum = u32_add_cc(product.lo, t7);
+            carry = product.hi + u32(sum.carry);
+            t7 = sum.sum;
+        }
+        {
+            let product = u32_mul_wide(a1, b7);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t8);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a2, b7);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t9);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a3, b7);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t10);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a4, b7);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t11);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a5, b7);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t12);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t12 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a6, b7);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t13);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t13 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(a7, b7);
+            let first = u32_add_cc(product.lo, carry);
+            let second = u32_add_cc(first.sum, t14);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t14 = second.sum;
+        }
+        t15 = carry;
+    }
+    return bigint_wide(
+        bigint(array<uint128,2>(uint128(t0,t1,t2,t3),uint128(t4,t5,t6,t7))),
+        bigint(array<uint128,2>(uint128(t8,t9,t10,t11),uint128(t12,t13,t14,t15))));
+}
+
+// Positive word-by-word REDC, valid for 0<=T<pR with R=2^256. Each step adds
+// m*p*B^i with m=-t[i]*p[0]^-1 mod B, cancelling the current low word.
+// For BN254 Fr, -p[0]^-1 mod B=0xEFFFFFFF, so m=-t[i]-(t[i]<<28) mod B.
+// The accumulated Q is <R: T+Q*p<2pR<R^2 since 2p<R. Thus every positive
+// intermediate sum fits 512 bits and the discarded carry above word15 is zero.
+// The final high half is <2p, so one existing conditional subtraction suffices.
+// This also covers fused sums of up to five canonical products: 5p<R gives
+// sum(a_i*b_i)<=5(p-1)^2<pR. Lazy [0,2p) operands require a different bound.
+fn poseidon_sparse_reduce_wide(wide : bigint_wide) -> bigint {
+    var t0 = wide.lo.limbs[0][0];
+    var t1 = wide.lo.limbs[0][1];
+    var t2 = wide.lo.limbs[0][2];
+    var t3 = wide.lo.limbs[0][3];
+    var t4 = wide.lo.limbs[1][0];
+    var t5 = wide.lo.limbs[1][1];
+    var t6 = wide.lo.limbs[1][2];
+    var t7 = wide.lo.limbs[1][3];
+    var t8 = wide.hi.limbs[0][0];
+    var t9 = wide.hi.limbs[0][1];
+    var t10 = wide.hi.limbs[0][2];
+    var t11 = wide.hi.limbs[0][3];
+    var t12 = wide.hi.limbs[1][0];
+    var t13 = wide.hi.limbs[1][1];
+    var t14 = wide.hi.limbs[1][2];
+    var t15 = wide.hi.limbs[1][3];
+    {
+        let m = 0u - t0 - (t0 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t0);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t1);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t1 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t2);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t2 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t3);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t3 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t4);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t5);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t6);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t7);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t8, carry);
+            t8 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t9, carry);
+            t9 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t10, carry);
+            t10 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t11, carry);
+            t11 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t12, carry);
+            t12 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t13, carry);
+            t13 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t14, carry);
+            t14 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    {
+        let m = 0u - t1 - (t1 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t1);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t2);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t2 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t3);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t3 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t4);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t5);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t6);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t7);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t8);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t9, carry);
+            t9 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t10, carry);
+            t10 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t11, carry);
+            t11 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t12, carry);
+            t12 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t13, carry);
+            t13 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t14, carry);
+            t14 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    {
+        let m = 0u - t2 - (t2 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t2);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t3);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t3 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t4);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t5);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t6);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t7);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t8);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t9);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t10, carry);
+            t10 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t11, carry);
+            t11 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t12, carry);
+            t12 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t13, carry);
+            t13 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t14, carry);
+            t14 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    {
+        let m = 0u - t3 - (t3 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t3);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t4);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t4 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t5);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t6);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t7);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t8);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t9);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t10);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t11, carry);
+            t11 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t12, carry);
+            t12 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t13, carry);
+            t13 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t14, carry);
+            t14 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    {
+        let m = 0u - t4 - (t4 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t4);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t5);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t5 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t6);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t7);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t8);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t9);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t10);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t11);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t12, carry);
+            t12 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t13, carry);
+            t13 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t14, carry);
+            t14 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    {
+        let m = 0u - t5 - (t5 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t5);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t6);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t6 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t7);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t8);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t9);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t10);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t11);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t12);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t12 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t13, carry);
+            t13 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t14, carry);
+            t14 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    {
+        let m = 0u - t6 - (t6 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t6);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t7);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t7 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t8);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t9);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t10);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t11);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t12);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t12 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t13);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t13 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t14, carry);
+            t14 = sum.sum;
+            carry = u32(sum.carry);
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    {
+        let m = 0u - t7 - (t7 << 28u);
+        var carry = 0u;
+        {
+            let product = u32_mul_wide(m, 0xf0000001u);
+            let first = u32_add_cc(product.lo, t7);
+            carry = product.hi + u32(first.carry);
+        }
+        {
+            let product = u32_mul_wide(m, 0x43e1f593u);
+            let first = u32_add_cc(product.lo, t8);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t8 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x79b97091u);
+            let first = u32_add_cc(product.lo, t9);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t9 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x2833e848u);
+            let first = u32_add_cc(product.lo, t10);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t10 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x8181585du);
+            let first = u32_add_cc(product.lo, t11);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t11 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xb85045b6u);
+            let first = u32_add_cc(product.lo, t12);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t12 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0xe131a029u);
+            let first = u32_add_cc(product.lo, t13);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t13 = second.sum;
+        }
+        {
+            let product = u32_mul_wide(m, 0x30644e72u);
+            let first = u32_add_cc(product.lo, t14);
+            let second = u32_add_cc(first.sum, carry);
+            carry = product.hi + u32(first.carry) + u32(second.carry);
+            t14 = second.sum;
+        }
+        {
+            let sum = u32_add_cc(t15, carry);
+            t15 = sum.sum;
+            carry = u32(sum.carry);
+        }
+    }
+    let reduced = bigint(array<uint128,2>(
+        uint128(t8,t9,t10,t11),uint128(t12,t13,t14,t15)));
+    return bn254fr_reduce(reduced);
+}
+// END GENERATED POSEIDON FIELD ARITHMETIC
+fn poseidon_sparse_mul(a: bigint, b: bigint) -> bigint {
+    return poseidon_sparse_reduce_wide(poseidon_sparse_mul_wide(a, b));
+}
+fn poseidon_sparse_to_mont(a: bigint) -> bigint {
+    return poseidon_sparse_mul(a, POSEIDON_R2);
+}
+fn poseidon_sparse_to_canonical(a: bigint) -> bigint {
+    return poseidon_sparse_mul(a, bigint_from_u32(1u));
+}
+fn poseidon_sparse_sbox(a: bigint) -> bigint {
+    let squared = poseidon_sparse_mul(a, a);
+    let fourth = poseidon_sparse_mul(squared, squared);
+    return poseidon_sparse_mul(fourth, a);
+}
+
+// Exact partial-round change of basis using independently checked constants:
+// 0..364 original constants; 365..904 60 blocks of [shift,bB(4),Bnext^-1*c(4)];
+// 905..920 restore B60 row-major; 921..925 restore offset v60.
+// All uploaded constants are Montgomery encoded. Hash semantics are unchanged.
+// Fused Montgomery dot products preserve the exact existing permutation.
+// Operands must be canonical Montgomery integers in [0,p), not lazy [0,2p).
+// With R=2^256, BN254 Fr satisfies 5p<R. Thus any sum of at most five
+// products obeys T<=5(p-1)^2<pR<R^2, including every positive partial sum.
+// The positive word-by-word reducer above returns the canonical residue
+// for the entire T<pR range. No extra reduction is needed after the fused dot.
+// This 512-bit addition propagates the low-half carry; the bound above rules
+// out high-half overflow. Affine offsets are added AFTER Montgomery reduction.
+fn poseidon_dot_wide_add(a: bigint_wide, b: bigint_wide) -> bigint_wide {
+    let low = bigint_add_cc(a.lo, b.lo);
+    let high = bigint_add(bigint_add(a.hi, b.hi), bigint_from_u32(u32(low.carry)));
+    return bigint_wide(low.sum, high);
+}
+
+fn poseidon_sparse_full_round(state: ptr<function, array<bigint, 5>>, round: u32) {
+    for (var lane = 0u; lane < 5u; lane++) {
+        (*state)[lane] = poseidon_sparse_sbox(poseidon_add((*state)[lane],
+            poseidon_constants[5u * round + lane]));
+    }
+    var next: array<bigint, 5>;
+    for (var row = 0u; row < 5u; row++) {
+        var sum = poseidon_sparse_mul_wide(poseidon_constants[340u + 5u * row], (*state)[0]);
+        for (var column = 1u; column < 5u; column++) {
+            sum = poseidon_dot_wide_add(sum, poseidon_sparse_mul_wide(
+                poseidon_constants[340u + 5u * row + column], (*state)[column]));
+        }
+        next[row] = poseidon_sparse_reduce_wide(sum);
+    }
+    *state = next;
+}
+
+fn poseidon_permute_sparse(state: ptr<function, array<bigint, 5>>) {
+    for (var round = 0u; round < 4u; round++) {
+        poseidon_sparse_full_round(state, round);
+    }
+    for (var round = 0u; round < 60u; round++) {
+        let base = 365u + 9u * round;
+        let nonlinear = poseidon_sparse_sbox(poseidon_add((*state)[0], poseidon_constants[base]));
+        var first = poseidon_sparse_mul_wide(poseidon_constants[340u], nonlinear);
+        // This dot product must read the OLD tail coordinates.
+        for (var column = 0u; column < 4u; column++) {
+            first = poseidon_dot_wide_add(first, poseidon_sparse_mul_wide(
+                poseidon_constants[base + 1u + column], (*state)[column + 1u]));
+        }
+        (*state)[0] = poseidon_sparse_reduce_wide(first);
+        for (var row = 0u; row < 4u; row++) {
+            (*state)[row + 1u] = poseidon_add((*state)[row + 1u], poseidon_sparse_mul(
+                poseidon_constants[base + 5u + row], nonlinear));
+        }
+    }
+    var restored: array<bigint, 5>;
+    restored[0] = poseidon_add((*state)[0], poseidon_constants[921u]);
+    for (var row = 0u; row < 4u; row++) {
+        var sum = poseidon_sparse_mul_wide(poseidon_constants[905u + 4u * row], (*state)[1]);
+        for (var column = 1u; column < 4u; column++) {
+            sum = poseidon_dot_wide_add(sum, poseidon_sparse_mul_wide(
+                poseidon_constants[905u + 4u * row + column], (*state)[column + 1u]));
+        }
+        // Keep the affine offset outside the wide accumulator's proven bound.
+        restored[row + 1u] = poseidon_add(poseidon_constants[922u + row], poseidon_sparse_reduce_wide(sum));
+    }
+    *state = restored;
+    for (var round = 64u; round < 68u; round++) {
+        poseidon_sparse_full_round(state, round);
+    }
+}
+
+
+// Scalar sparse entry points retain the baseline I/O and padding exactly.
+@compute @workgroup_size(64)
+fn poseidon_columns_sparse(@builtin(global_invocation_id) gid: vec3u) {
+    let column = gid.x;
+    let n = poseidon_params.shape.x;
+    if (column >= n) { return; }
+    var state: array<bigint, 5>;
+    if ((poseidon_params.shape.w & 1u) != 0u) {
+        let domain = bigint(array<uint128, 2>(
+            uint128(poseidon_params.domain.x, poseidon_params.domain.y, 0u, 0u), uint128(0u)));
+        state[4] = poseidon_sparse_to_mont(domain);
+    } else {
+        for (var lane = 0u; lane < 5u; lane++) {
+            state[lane] = poseidon_output[lane * n + column];
+        }
+    }
+    var position = poseidon_params.shape.z & 3u;
+    for (var row = 0u; row < poseidon_params.shape.y; row++) {
+        state[position] = poseidon_add(state[position], poseidon_sparse_to_mont(poseidon_input[row * n + column]));
+        position++;
+        if (position == 4u) {
+            poseidon_permute_sparse(&state);
+            position = 0u;
+        }
+    }
+    if ((poseidon_params.shape.w & 2u) != 0u) {
+        // CPU sponge::finish always pads and permutes, including exact-rate
+        // message lengths and empty messages. BN254_mont_R represents one.
+        state[position] = poseidon_add(state[position], BN254_mont_R);
+        poseidon_permute_sparse(&state);
+        state[0] = poseidon_sparse_to_canonical(state[0]);
+    }
+    for (var lane = 0u; lane < 5u; lane++) {
+        poseidon_output[lane * n + column] = state[lane];
+    }
+}
+
+@compute @workgroup_size(64)
+fn poseidon_merkle_sparse(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= poseidon_params.shape.y) { return; }
+    let parent = poseidon_params.shape.z + gid.x;
+    var state: array<bigint, 5>;
+    state[0] = poseidon_sparse_to_mont(poseidon_output[2u * parent + 1u]);
+    state[1] = poseidon_sparse_to_mont(poseidon_output[2u * parent + 2u]);
+    state[4] = poseidon_sparse_to_mont(POSEIDON_NODE_DOMAIN);
+    poseidon_permute_sparse(&state);
+    poseidon_output[parent] = poseidon_sparse_to_canonical(state[0]);
+}
+
+// Direct arithmetic test entry; the prover never dispatches this pipeline.
+// Input records contain five pairs of raw canonical integers (ten fields).
+// shape.x is the record count and shape.y is a tested dot length in [1,5].
+// Leaving operands unconverted exercises the actual p-1 accumulator bound.
+@compute @workgroup_size(64)
+fn poseidon_dot_property_test(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= poseidon_params.shape.x) { return; }
+    let base = 10u * gid.x;
+    var sum = poseidon_sparse_mul_wide(poseidon_input[base], poseidon_input[base + 1u]);
+    for (var term = 1u; term < poseidon_params.shape.y; term++) {
+        sum = poseidon_dot_wide_add(sum, poseidon_sparse_mul_wide(
+            poseidon_input[base + 2u * term], poseidon_input[base + 2u * term + 1u]));
+    }
+    poseidon_output[gid.x] = poseidon_sparse_reduce_wide(sum);
+}
+
+// Direct full-width arithmetic validation; the prover never dispatches this
+// pipeline. Two input fields hold raw 256-bit operands (mode 0), or the low
+// and high halves of T<pR (mode 1). Two output fields hold the raw 512-bit
+// product, or the canonical REDC output followed by zero, respectively.
+@compute @workgroup_size(64)
+fn poseidon_arithmetic_boundary_test(@builtin(global_invocation_id) gid: vec3u) {
+    if (gid.x >= poseidon_params.shape.x) { return; }
+    let a = poseidon_input[2u * gid.x];
+    let b = poseidon_input[2u * gid.x + 1u];
+    if (poseidon_params.shape.y == 0u) {
+        let product = poseidon_sparse_mul_wide(a, b);
+        poseidon_output[2u * gid.x] = product.lo;
+        poseidon_output[2u * gid.x + 1u] = product.hi;
+    } else {
+        poseidon_output[2u * gid.x] = poseidon_sparse_reduce_wide(bigint_wide(a, b));
+        poseidon_output[2u * gid.x + 1u] = bigint_from_u32(0u);
+    }
+}

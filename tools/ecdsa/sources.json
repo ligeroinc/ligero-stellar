@@ -1,0 +1,24 @@
+{
+  "adapted_from": "../ligero-prover/benchmarks/ecdsa",
+  "source_files": {
+    "evaluate.py": {
+      "original": "evaluate.py",
+      "sha256": "24f6710f5912e5daa5cc3c6b7750b4f00c5c7fcc171d5de9988fab1daf17729e"
+    },
+    "lowering.py": {
+      "original": "emit.py",
+      "sha256": "dba846950bf8f18a6d683de178c2036b83e6c27fdef50d68849d09e61ae04988"
+    }
+  },
+  "upstream_references": {
+    "openvm": {
+      "revision": "59a69b8b0cbee7011ac978e4cc07707ee3681944",
+      "remote": "https://github.com/openvm-org/openvm.git"
+    },
+    "plonky2-ecdsa": {
+      "revision": "bdb6504bca250db1548cdcce2407d4e334990c33",
+      "remote": "https://github.com/0xPolygonZero/plonky2-ecdsa.git"
+    }
+  },
+  "purpose": "Reuse fused affine secp256k1/GLV/convolution arithmetic with topology-only LCIR0002 and reusable witness allocation plan."
+}
